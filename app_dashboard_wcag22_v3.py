@@ -53,10 +53,7 @@ def cargar_tablas(db_path: str):
 
 def main():
     st.title("Evaluación de Accesibilidad Web — WCAG 2.2 (Niveles A y AA)")
-    st.caption(
-        "Repositorio estructurado V3 y tablero analítico con trazabilidad: "
-        "Institución → Página → Ejecución → Evaluación → Hallazgos"
-    )
+    
 
     if not os.path.exists(DB_FILE):
         st.warning(
