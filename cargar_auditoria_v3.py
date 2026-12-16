@@ -344,7 +344,16 @@ ELEMENTOS_AFECTADOS = {
 }
 
 OCURRENCIAS_CONOCIDAS = {
+    "PIL-001": 1,
+    "PIL-002": 1,
+    "PIL-003": 1,
+    "PIL-004": 1,
+    "PIL-005": 1,
+    "PIL-006": 1,
     "PIL-007": 5,
+    "PIL-008": 1,
+    "PIL-009": 1,
+    "PIL-010": 1,
     "PIL-011": 18,
     "PIL-012": 3,
     "PIL-013": 110,
@@ -387,7 +396,7 @@ def _extract_vista_code(pagina_estado: str, default: str = "SRI-V1") -> str:
     m = re.search(r"\(([A-Z0-9]+-V\d+)\)", str(pagina_estado), flags=re.IGNORECASE)
     if m:
         return m.group(1).upper()
-    m2 = re.search(r" ([A-Z0-9]+-V\d+) ", str(pagina_estado), flags=re.IGNORECASE)
+    m2 = re.search(r"\b([A-Z0-9]+-V\d+)\b", str(pagina_estado), flags=re.IGNORECASE)
     if m2:
         return m2.group(1).upper()
     return default
@@ -398,7 +407,7 @@ def _extract_ocurrencias(cod_h: str, pasos: str, evidencia: str) -> int:
         return OCURRENCIAS_CONOCIDAS[cod_h]
     combined = f"{pasos or ''} {evidencia or ''}"
     for pat in [
-        r" (\d+)\s+(?:ocurrencias|incidencias|instancias|imágenes funcionales) ",
+        r"\b(\d+)\s+(?:ocurrencias|incidencias|instancias|imágenes funcionales)\b",
         r"WAVE\s*\(\s*(\d+)\s+Errors",
         r"Consolidar las\s+(\d+)\s+incidencias",
     ]:
@@ -418,14 +427,18 @@ def _infer_view_state(vista_code: str, crit_code: str, consolidated_state: str, 
     if consolidated_state == "Pendiente":
         return "Pendiente"
 
+    # Criterios consolidados transversalmente a partir de SRI-V2/SRI-V3 que permanecieron Pendiente en SRI-V1
+    if vista_code == "SRI-V1" and crit_code in {"1.4.13", "2.4.5", "3.2.3", "3.2.4", "3.2.6"}:
+        return "Pendiente"
+
     txt = just_text or ""
     if re.search(rf"Hallazgo\s+[A-Z0-9-]+\s*\({re.escape(vista_code)}[:\)]", txt, flags=re.IGNORECASE):
         return "No cumple"
     if re.search(rf",\s*[A-Z0-9-]+\s*\({re.escape(vista_code)}[:\)]", txt, flags=re.IGNORECASE):
         return "No cumple"
-    if re.search(rf"pendiente[^.;]* {re.escape(vista_code)} ", txt, flags=re.IGNORECASE):
+    if re.search(rf"pendiente[^.;(\n]*\b{re.escape(vista_code)}\b", txt, flags=re.IGNORECASE):
         return "Pendiente"
-    if re.search(rf" {re.escape(vista_code)} ", txt):
+    if re.search(rf"\b{re.escape(vista_code)}\b", txt):
         return "Cumple"
     return "Pendiente"
 
