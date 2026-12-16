@@ -1,7 +1,7 @@
 """
-ETL v3.6: Carga Matriz Excel WCAG 2.2 (v3/v5) hacia SQLite (accesibilidad_wcag22_v3.db)
-Soporta múltiples vistas auditadas (SRI-V1, SRI-V2, SRI-V3 y futuras vistas/portales).
-Trazabilidad: Institución -> Página -> Ejecución -> Evaluación -> Hallazgos
+ETL v3.7: Carga Matriz Excel WCAG 2.2 (v3) hacia SQLite (accesibilidad_wcag22_v3.db)
+Compatible con encabezados exactos del Excel ('Fecha de Captura', 'Observaciones / Redirección', etc.)
+y trazabilidad multivista (SRI-V1, SRI-V2, SRI-V3 y futuras vistas/portales).
 """
 import os
 import re
@@ -352,8 +352,16 @@ OCURRENCIAS_CONOCIDAS = {
 }
 
 
+def _get_col(row, candidates, default=None):
+    """Obtiene el valor de la primera columna coincidente (tolerante a variaciones de encabezado)."""
+    for col in candidates:
+        if col in row.index:
+            return row[col]
+    return default
+
+
 def _norm_dt(val):
-    if pd.isna(val) or str(val).strip() == "":
+    if val is None or pd.isna(val) or str(val).strip() == "":
         return None
     s = str(val).strip()
     if len(s) == 10:
@@ -364,7 +372,7 @@ def _norm_dt(val):
 
 
 def _parse_http(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return None
     txt = str(val).strip()
     for token in txt.replace("/", " ").split():
@@ -379,7 +387,7 @@ def _extract_vista_code(pagina_estado: str, default: str = "SRI-V1") -> str:
     m = re.search(r"\(([A-Z0-9]+-V\d+)\)", str(pagina_estado), flags=re.IGNORECASE)
     if m:
         return m.group(1).upper()
-    m2 = re.search(r"([A-Z0-9]+-V\d+)", str(pagina_estado), flags=re.IGNORECASE)
+    m2 = re.search(r" ([A-Z0-9]+-V\d+) ", str(pagina_estado), flags=re.IGNORECASE)
     if m2:
         return m2.group(1).upper()
     return default
@@ -390,7 +398,7 @@ def _extract_ocurrencias(cod_h: str, pasos: str, evidencia: str) -> int:
         return OCURRENCIAS_CONOCIDAS[cod_h]
     combined = f"{pasos or ''} {evidencia or ''}"
     for pat in [
-        r"(\d+)\s+(?:ocurrencias|incidencias|instancias|imágenes funcionales)",
+        r" (\d+)\s+(?:ocurrencias|incidencias|instancias|imágenes funcionales) ",
         r"WAVE\s*\(\s*(\d+)\s+Errors",
         r"Consolidar las\s+(\d+)\s+incidencias",
     ]:
@@ -411,21 +419,18 @@ def _infer_view_state(vista_code: str, crit_code: str, consolidated_state: str, 
         return "Pendiente"
 
     txt = just_text or ""
-    # Si la justificación menciona explícitamente un hallazgo/incumplimiento asociado a esta vista
     if re.search(rf"Hallazgo\s+[A-Z0-9-]+\s*\({re.escape(vista_code)}[:\)]", txt, flags=re.IGNORECASE):
         return "No cumple"
     if re.search(rf",\s*[A-Z0-9-]+\s*\({re.escape(vista_code)}[:\)]", txt, flags=re.IGNORECASE):
         return "No cumple"
-    # Si la justificación indica explícitamente que sigue pendiente en esta vista
-    if re.search(rf"pendiente[^.;]*{re.escape(vista_code)}", txt, flags=re.IGNORECASE):
+    if re.search(rf"pendiente[^.;]* {re.escape(vista_code)} ", txt, flags=re.IGNORECASE):
         return "Pendiente"
-    # Si la vista está explícitamente mencionada como verificada / cumplió
-    if re.search(rf"{re.escape(vista_code)}", txt):
+    if re.search(rf" {re.escape(vista_code)} ", txt):
         return "Cumple"
     return "Pendiente"
 
 
-def cargar_datos_v3(excel_path: str = EXCEL_FILE):
+def cargar_datos_v3(excel_path: str = EXCEL_FILE, db_path: str = DB_FILE):
     if not os.path.exists(excel_path):
         for candidate in [
             "Matriz_Criterios_WCAG22_Auditoria_v3.xlsx",
@@ -436,13 +441,12 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
                 excel_path = candidate
                 break
 
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(db_path)
     cur = conn.cursor()
 
     if os.path.exists(SCHEMA_FILE):
         with open(SCHEMA_FILE, "r", encoding="utf-8") as f:
             schema_sql = f.read()
-        # Asegura limpieza previa de vistas/tablas para sincronización idempotente
         cur.executescript("""
             PRAGMA foreign_keys = OFF;
             DROP VIEW IF EXISTS vw_metricas_por_portal;
@@ -469,8 +473,14 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
     for _, r in df_traz.iterrows():
         cod_v = str(r["ID Vista"]).strip()
         estado_aud = str(r["Estado de Auditoría"]).strip()
-        fecha_cap = _norm_dt(r["Fecha y Hora Captura"])
-        obs_v = None if pd.isna(r["Observaciones / Redirección"]) else str(r["Observaciones / Redirección"]).strip()
+        raw_fecha = _get_col(r, ["Fecha de Captura", "Fecha y Hora Captura"])
+        fecha_cap = _norm_dt(raw_fecha)
+        raw_obs = _get_col(r, ["Observaciones / Redirección", "Observaciones"])
+        obs_v = None if raw_obs is None or pd.isna(raw_obs) else str(raw_obs).strip()
+        raw_url = _get_col(r, ["URL Concreta Auditada", "URL Concreta"])
+        url_v = None if raw_url is None or pd.isna(raw_url) else str(raw_url).strip()
+        raw_http = _get_col(r, ["Estado HTTPS / HTTP", "Estado HTTP"])
+
         cur.execute(
             """INSERT INTO vistas_muestra
                (codigo_vista, id_portal, tipo_vista_wcag_em, url_concreta, estado_http, fecha_hora_captura, estado_auditoria, observaciones)
@@ -479,8 +489,8 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
                 cod_v,
                 int(r["N° Portal"]),
                 str(r["Tipo de Vista (WCAG-EM)"]).strip(),
-                None if pd.isna(r["URL Concreta Auditada"]) else str(r["URL Concreta Auditada"]).strip(),
-                _parse_http(r["Estado HTTPS / HTTP"]),
+                url_v,
+                _parse_http(raw_http),
                 fecha_cap,
                 estado_aud,
                 obs_v,
@@ -528,7 +538,6 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
         if cod_v not in vistas_con_hallazgos:
             vistas_con_hallazgos.append(cod_v)
 
-    # Determinar todas las vistas auditadas en orden de aparición en Trazabilidad
     vistas_auditadas = []
     for cod_v, meta in vista_meta.items():
         if meta["estado_auditoria"].lower().startswith("auditada") or cod_v in vistas_con_hallazgos:
@@ -537,8 +546,6 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
         vistas_auditadas = ["SRI-V1"]
 
     # 4. Crear ejecuciones y evaluaciones por cada vista auditada
-    col_just = "Justificación / Evidencia / Motivo del Estado"
-    has_just = col_just in df_crit.columns
     eval_id_by_vista_criterio = {}
     ejec_id_by_vista = {}
 
@@ -577,9 +584,8 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
         for _, r in df_crit.iterrows():
             cod_c = str(r["Criterio"]).strip()
             estado_cons = str(r["Estado de Evaluación"]).strip()
-            just_val = None
-            if has_just and not pd.isna(r[col_just]) and str(r[col_just]).strip() != "":
-                just_val = str(r[col_just]).strip()
+            raw_just = _get_col(r, ["Justificación / Evidencia / Motivo del Estado", "Justificación"])
+            just_val = None if raw_just is None or pd.isna(raw_just) or str(raw_just).strip() == "" else str(raw_just).strip()
 
             estado_vista = _infer_view_state(cod_v, cod_c, estado_cons, just_val, hall_fails)
             cur.execute(
@@ -623,7 +629,10 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
 
         id_eval = eval_id_by_vista_criterio[(cod_v, cod_c)]
         pasos_txt = str(r["Pasos Reproducibles"]).strip()
-        evid_txt = None if pd.isna(r["Evidencia y Vínculo"]) else str(r["Evidencia y Vínculo"]).strip()
+        raw_ev = _get_col(r, ["Evidencia y Vínculo", "Evidencia"])
+        evid_txt = None if raw_ev is None or pd.isna(raw_ev) else str(raw_ev).strip()
+        raw_rec = _get_col(r, ["Recomendación Técnica", "Recomendación"])
+        rec_txt = None if raw_rec is None or pd.isna(raw_rec) else str(raw_rec).strip()
         ocurr = _extract_ocurrencias(cod_h, pasos_txt, evid_txt)
 
         cur.execute(
@@ -642,13 +651,13 @@ def cargar_datos_v3(excel_path: str = EXCEL_FILE):
                 pasos_txt,
                 evid_txt,
                 str(r["Severidad"]).strip(),
-                None if pd.isna(r["Recomendación Técnica"]) else str(r["Recomendación Técnica"]).strip(),
+                rec_txt,
             )
         )
 
     conn.commit()
     conn.close()
-    print(f"Base de datos '{DB_FILE}' generada y poblada correctamente desde '{excel_path}'.")
+    print(f"Base de datos '{db_path}' generada y poblada correctamente desde '{excel_path}'.")
 
 
 if __name__ == "__main__":
