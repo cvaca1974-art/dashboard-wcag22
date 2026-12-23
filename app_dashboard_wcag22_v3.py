@@ -5,6 +5,7 @@ Conecta con SQLite V3 (accesibilidad_wcag22_v3.db) y sincroniza desde Excel V3.
 Trazabilidad: Institución -> Página -> Ejecución -> Evaluación -> Hallazgos
 """
 
+import importlib.util
 import os
 import sqlite3
 import pandas as pd
@@ -16,8 +17,17 @@ st.set_page_config(
     layout="wide",
 )
 
-DB_FILE = "accesibilidad_wcag22_v3.db"
-EXCEL_FILE = "Matriz_Criterios_WCAG22_Auditoria_v3.xlsx"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "accesibilidad_wcag22_v3.db")
+EXCEL_FILE = os.path.join(BASE_DIR, "Matriz_Criterios_WCAG22_Auditoria_v3_actualizada.xlsx")
+ETL_FILE = os.path.join(BASE_DIR, "cargar_auditoria_v3_11_actualizado.py")
+
+
+def _ejecutar_etl(excel_path: str, db_path: str):
+    spec = importlib.util.spec_from_file_location("cargar_auditoria_v3_11_actualizado", ETL_FILE)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    modulo.cargar_datos_v3(excel_path, db_path)
 
 
 @st.cache_data(ttl=10)
@@ -51,20 +61,40 @@ def cargar_tablas(db_path: str):
     }
 
 
+def consolidar_estados(df_eval: pd.DataFrame, group_cols: list) -> pd.DataFrame:
+    """Consolida evaluaciones aplicando la regla estricta WCAG-EM:
+    No cumple > Cumple > No aplica > Pendiente.
+    """
+    if df_eval.empty:
+        return pd.DataFrame(columns=group_cols + ["estado_consolidado"])
+    prioridad = {"No cumple": 0, "Cumple": 1, "No aplica": 2, "Pendiente": 3}
+    tmp = df_eval[group_cols + ["estado_evaluacion"]].copy()
+    tmp["_prio"] = tmp["estado_evaluacion"].map(prioridad).fillna(3)
+    return (
+        tmp.sort_values("_prio")
+        .groupby(group_cols, as_index=False)["estado_evaluacion"]
+        .first()
+        .rename(columns={"estado_evaluacion": "estado_consolidado"})
+    )
+
+
 def main():
     st.title("Evaluación de Accesibilidad Web — WCAG 2.2 (Niveles A y AA)")
     
 
     if not os.path.exists(DB_FILE):
         st.warning(
-            f"No se encontró '{DB_FILE}' en la carpeta del proyecto. "
-            "Haz clic en el botón de abajo o ejecuta 'python cargar_auditoria_v3.py'."
+            f"No se encontró '{os.path.basename(DB_FILE)}' en la carpeta del dashboard. "
+            "Haz clic en el botón de abajo o ejecuta 'python cargar_auditoria_v3_11_actualizado.py'."
         )
-        if os.path.exists("cargar_auditoria_v3.py") and st.button("Generar base de datos V3 ahora"):
-            import cargar_auditoria_v3
-            cargar_auditoria_v3.cargar_datos_v3()
-            st.cache_data.clear()
-            st.rerun()
+        if os.path.exists(ETL_FILE) and os.path.exists(EXCEL_FILE):
+            if st.button("Generar base de datos V3 ahora"):
+                _ejecutar_etl(EXCEL_FILE, DB_FILE)
+                st.cache_data.clear()
+                st.rerun()
+        else:
+            faltantes = [os.path.basename(p) for p in (ETL_FILE, EXCEL_FILE) if not os.path.exists(p)]
+            st.info(f"Para regenerar la base coloca junto al dashboard: {', '.join(faltantes)}")
         return
 
     data = cargar_tablas(DB_FILE)
@@ -116,12 +146,14 @@ def main():
         st.cache_data.clear()
         st.rerun()
 
-    if os.path.exists("cargar_auditoria_v3.py") and os.path.exists(EXCEL_FILE):
+    if os.path.exists(ETL_FILE) and os.path.exists(EXCEL_FILE):
         if st.sidebar.button("Sincronizar Excel V3 → SQLite V3"):
-            import cargar_auditoria_v3
-            cargar_auditoria_v3.cargar_datos_v3(EXCEL_FILE)
+            _ejecutar_etl(EXCEL_FILE, DB_FILE)
             st.cache_data.clear()
             st.rerun()
+    else:
+        faltantes = [os.path.basename(p) for p in (ETL_FILE, EXCEL_FILE) if not os.path.exists(p)]
+        st.sidebar.caption(f"Sincronización deshabilitada; falta en la carpeta: {', '.join(faltantes)}")
 
     # --- Joins respetando Modelo V3: Evaluación -> Ejecución -> Vista -> Institución ---
     ev_join = (
@@ -151,29 +183,63 @@ def main():
     if sev_sel != "Todas":
         hall_join = hall_join[hall_join["severidad"] == sev_sel]
 
-    # --- KPIs diferenciados (cumplimiento, cobertura, hallazgos y ocurrencias) ---
+    # --- KPIs consolidados WCAG-EM (alineados con Resumen Ejecutivo y vw_metricas_por_portal) ---
     st.subheader("Indicadores clave del alcance seleccionado")
 
-    total_evals = len(ev_join)
-    n_cumple = int((ev_join["estado_evaluacion"] == "Cumple").sum()) if total_evals else 0
-    n_nocumple = int((ev_join["estado_evaluacion"] == "No cumple").sum()) if total_evals else 0
-    n_noaplica = int((ev_join["estado_evaluacion"] == "No aplica").sum()) if total_evals else 0
-    n_pend = int((ev_join["estado_evaluacion"] == "Pendiente").sum()) if total_evals else 0
+    # Si se muestran todas las vistas, consolidar por (portal, criterio); si se filtra una vista, por (portal, vista, criterio)
+    es_vista_unica = cod_v_filtro is not None
+    cols_grupo_cons = ["id_portal", "id_vista", "id_criterio"] if es_vista_unica else ["id_portal", "id_criterio"]
+    ev_cons = consolidar_estados(ev_join, cols_grupo_cons)
 
-    denominador_pcd = n_cumple + n_nocumple
-    pcd_calc = round((n_cumple / denominador_pcd) * 100, 2) if denominador_pcd > 0 else 0.0
-    cobertura_calc = round(((n_cumple + n_nocumple + n_noaplica) / total_evals) * 100, 2) if total_evals > 0 else 0.0
+    total_cons = len(ev_cons)
+    cons_cumple = int((ev_cons["estado_consolidado"] == "Cumple").sum()) if total_cons else 0
+    cons_nocumple = int((ev_cons["estado_consolidado"] == "No cumple").sum()) if total_cons else 0
+    cons_noaplica = int((ev_cons["estado_consolidado"] == "No aplica").sum()) if total_cons else 0
+    cons_pend = int((ev_cons["estado_consolidado"] == "Pendiente").sum()) if total_cons else 0
+
+    denom_cons = cons_cumple + cons_nocumple
+    pcd_cons = round((cons_cumple / denom_cons) * 100, 2) if denom_cons > 0 else 0.0
+    cob_cons = round(((cons_cumple + cons_nocumple + cons_noaplica) / total_cons) * 100, 2) if total_cons > 0 else 0.0
 
     total_hallazgos = int(hall_join["id_hallazgo"].nunique()) if not hall_join.empty else 0
     total_ocurrencias = int(hall_join.drop_duplicates("id_hallazgo")["ocurrencias"].sum()) if not hall_join.empty else 0
 
+    if es_vista_unica:
+        st.caption(
+            f"Consolidado por criterio en {cod_v_filtro} "
+            "(regla WCAG-EM: No cumple > Cumple > No aplica > Pendiente)."
+        )
+        etiqueta_pcd = "PCD vista (%)"
+    else:
+        st.caption(
+            "Consolidado WCAG-EM por portal y criterio "
+            "(regla: No cumple > Cumple > No aplica > Pendiente; alineado con Resumen Ejecutivo)."
+        )
+        etiqueta_pcd = "PCD WCAG-EM (%)"
+
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("PCD descriptivo (%)", f"{pcd_calc:.2f}%")
-    c2.metric("Cobertura eval. (%)", f"{cobertura_calc:.2f}%")
-    c3.metric("Eval. Cumple", n_cumple)
-    c4.metric("Eval. No cumple", n_nocumple)
-    c5.metric("Pendientes / N.A.", f"{n_pend} / {n_noaplica}")
-    c6.metric("Hallazgos (Ocurrencias)", f"{total_hallazgos} ({total_ocurrencias})")
+    c1.metric(
+        etiqueta_pcd,
+        f"{pcd_cons:.2f}%",
+        help="Porcentaje de criterios conformes: Cumple / (Cumple + No cumple) sobre el consolidado.",
+    )
+    c2.metric(
+        "Cobertura (%)",
+        f"{cob_cons:.2f}%",
+        help="(Cumple + No cumple + No aplica) / total de criterios consolidados.",
+    )
+    c3.metric("Crit. Cumple", cons_cumple)
+    c4.metric("Crit. No cumple", cons_nocumple)
+    c5.metric(
+        "Pend. / N.A.",
+        f"{cons_pend} / {cons_noaplica}",
+        help="Criterios consolidados Pendientes / No aplica.",
+    )
+    c6.metric(
+        "Hallazgos (Ocurr.)",
+        f"{total_hallazgos} ({total_ocurrencias})",
+        help="Hallazgos únicos (total de ocurrencias).",
+    )
 
     st.divider()
 
@@ -182,6 +248,7 @@ def main():
 
     with col_izq:
         st.markdown("### Evaluaciones por Principio POUR y Estado")
+        st.caption("Conteo granular sobre evaluaciones (vista × criterio).")
         if not ev_join.empty:
             tabla_pour = (
                 ev_join.groupby(["principio_pour", "estado_evaluacion"])["id_evaluacion"]
@@ -194,6 +261,7 @@ def main():
 
     with col_der:
         st.markdown("### Hallazgos únicos por Severidad")
+        st.caption("Conteo de hallazgos únicos sin duplicados.")
         if not hall_join.empty:
             tabla_sev = hall_join.drop_duplicates("id_hallazgo").groupby("severidad")["id_hallazgo"].count()
             st.bar_chart(tabla_sev)
